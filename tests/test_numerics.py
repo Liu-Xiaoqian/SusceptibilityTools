@@ -25,6 +25,29 @@ def small_model(twist=False):
 
 
 class NumericalChecks(unittest.TestCase):
+    def test_twisted_mesh_pairs_and_ivc_valley_density(self):
+        model = RhombohedralMultilayer(nlayer=2, V=3, theta=1, Qcut=1, reverse=False)
+        for N in (4, 5, 36):
+            model.init_mesh(N)
+            points = {tuple(k) for k in model.k.T}
+            self.assertTrue(all(tuple(-k) in points for k in model.k.T))
+            self.assertTrue(np.all(abs(model.k) < .5))
+
+        model.init_mesh(4)
+        model.calculate_bandstructure()
+        model.energy_window(300)
+        assert_allclose(model.e[0], model.e[1, ::-1], atol=1e-13)
+        assert_array_equal(model.band_mask[0], model.band_mask[1, ::-1])
+        area = abs(np.linalg.det(model.cell))
+        U4 = tensor(19, J=-6) * (np.sqrt(3) / 2 * 2.46**2) / area
+        states = []
+        hartree_fock(model, U4, T=4.2, occ=-1 * 1e4 / area,
+                    sigma_seed=.02 * np.kron(s0, sx), max_iter=1,
+                    verbose=False, callback=states.append)
+        rho = states[0]['rho']
+        assert_allclose(rho[0, 0], rho[1, 1], atol=1e-12, rtol=0)
+        assert_allclose(rho[2, 2], rho[3, 3], atol=1e-12, rtol=0)
+
     def test_pauli_algebra(self):
         assert_allclose(sx @ sy, 1j * sz)
         for sigma in (sx, sy, sz):

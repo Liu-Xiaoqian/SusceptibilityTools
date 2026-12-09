@@ -7,7 +7,7 @@ instabilities, and Hartree–Fock calculations. Import it as `chi_tools`.
 
 - Particle–hole and particle–particle susceptibilities with energy-window selection.
 - Bare and dressed interaction vertices and instability classification.
-- Full-band Hartree–Fock for spin/valley polarization and intervalley coherence.
+- Full-band or energy-window Hartree–Fock for spin/valley polarization and intervalley coherence.
 - A rhombohedral multilayer model, with support for user-supplied band data.
 
 ## Install
@@ -36,7 +36,7 @@ model.init_mesh(N=4000)
 model.calculate_bandstructure()
 model.calculate_inverse_bandstructure()
 model.calculate_mu(occ=0, T=4.2)
-model.energy_window(cutoff=600)  # mu0 +/- 600 meV; susceptibility only.
+model.energy_window(cutoff=600)  # mu0 +/- 600 meV for susceptibility and HF.
 calculate_chi(model)           # Sets model.chi_ph and model.chi_pp.
 
 U4 = tensor(V0=16, J=-4)
@@ -69,8 +69,15 @@ constraint on subsequent HF updates.
 HF stores `sigma`, `rho`, and `mu_hf` on the model;
 it returns nothing. `calculate_hf_band` stores energies in `e_hf`, with shape
 `(nk, 4 * nband)`. Call it after each solve when bands are needed.
-The bare bands and `model.mu` remain unchanged. HF always uses full bands,
-independently of the susceptibility window.
+The bare bands and `model.mu` remain unchanged. HF uses the selected energy
+window, or all bands if `energy_window` was not called. Outside the window,
+bands stay at their bare energies and contribute to filling and diagonal density.
+Use `workers=12` in `hartree_fock` and `calculate_hf_band` to parallelize
+momenta within one node. Set BLAS thread counts before starting Python so
+workers times BLAS threads does not exceed allocated CPUs. HF retains small
+flavor-density weights instead of full eigenvectors between iteration steps.
+The window reduces HF matrix memory but neglects interaction-induced changes in those
+bands. Full bare eigenvectors are still stored on the model.
 
 To continue a calculation, use `model.sigma` as the seed:
 
@@ -80,6 +87,49 @@ hartree_fock(model, U4, T=4.2, occ=0, sigma_seed=model.sigma)
 
 For a later session, save `model.sigma` with `np.save` and load it as the seed
 after preparing the same model and parameters.
+For periodic checkpoints, `callback(state)` receives each completed iteration's
+`iteration`, `sigma`, `sigma_next`, `rho`, `mu_hf`, `error`, `converged`, and
+`iteration_seconds`. Resume with `sigma_seed=state["sigma_next"]` and
+`start_iter=state["iteration"]`; `max_iter` is the total iteration limit.
+
+## Parallel runs (MPI)
+
+`mpi4py` is optional (`python -m pip install -e ".[mpi]"`). If it imports, the
+same script runs in parallel under MPI; otherwise everything is serial.
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+mpirun -n 32 python my_script.py
+```
+
+Momenta are split into contiguous blocks, one per rank, in the band structure,
+`calculate_mu`, `energy_window`, `calculate_chi`, `hartree_fock`, and
+`calculate_hf_band`. Each k-sum is a local sum followed by an MPI reduction.
+Inside a rank, `workers=` adds threads over momenta in `calculate_bandstructure`,
+`calculate_inverse_bandstructure`, `calculate_chi`, `hartree_fock`, and
+`calculate_hf_band`. Keep ranks × workers × BLAS threads ≤ allocated CPUs.
+
+- Models use `MPI.COMM_WORLD` by default. Pass `comm=MPI.COMM_SELF` to
+  `RhombohedralMultilayer` (or set `model.comm`) to run independent parameter
+  points on each rank instead.
+- `model.k` holds the whole mesh. Band arrays (`h`, `e`, `u`, `*_inv`, `band_mask`,
+  `e_active`, ...) hold only this rank's momenta, `model.k[:, model.k_slice]`, so
+  memory per rank shrinks with the number of ranks. Use
+  `chi_tools.parallel.gather_k(model, model.e)` to collect them on all ranks.
+  `calculate_bandstructure(store_h=False)` skips storing `h`.
+- `mu`, `mu0`, `chi_ph`, `chi_pp`, `sigma`, `rho`, `mu_hf`, and `e_hf` (all
+  momenta) are identical on every rank.
+- Every rank must make these calls. Print and write files on rank 0 only
+  (`chi_tools.parallel.is_root()`), including inside HF `callback`s. HF prints only
+  on rank 0.
+- `classify_instability(..., comm=MPI.COMM_WORLD)` splits large parameter grids.
+  Its default is serial, so it is safe in rank-0-only post-processing.
+- Custom models without `k_slice` are assumed to hold all momenta on every rank.
+  The loops are then split and reduced over `model.comm` (default `COMM_WORLD`).
+
+Check MPI against serial results with
+`mpirun -n 3 python -m unittest discover -s tests -p test_mpi.py`.
+Run the other tests serially, because some of them index full band arrays directly.
 
 ## Conventions
 
@@ -101,6 +151,7 @@ interactions must follow the same cell normalization.
 chi_tools/
 ├── models/rhombohedral_multilayer.py  # Hamiltonian, bands, filling, energy window
 ├── constants.py                     # Physical constants and Pauli matrices
+├── parallel.py                      # Optional mpi4py helpers (k splitting, reductions)
 ├── calculate_chi.py                 # PH and PP bubbles
 ├── vertex.py                        # Interaction tensors and channel vertices
 ├── phase_diagram.py                 # Kernels and instability classification

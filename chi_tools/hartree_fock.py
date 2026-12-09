@@ -1,4 +1,13 @@
-"""Self-consistent Hartree-Fock calculations for Stoner and IVC order."""
+"""Self-consistent Hartree-Fock calculations for Stoner and IVC order.
+
+Momenta are split across MPI ranks (chi_tools.parallel) and across ``workers``
+threads per rank. The filling and the density matrix are k-sums,
+
+    n(mu)    = factor * sum_{k,n} [f(E_kn - mu) - 1/2]
+    rho[a,b] = 1/N^2 sum_k { sum_n [f(E_kn - mu) - 1/2] <c_a c_b^dag>_kn + frozen bands },
+
+so each rank sums its own momenta and the partial sums are added over ranks.
+"""
 
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -9,6 +18,7 @@ from scipy.optimize import brentq
 from scipy.special import expit
 
 from .constants import kB
+from .parallel import allgather_rows, allmax, allmin, allsum, is_root, local_k
 
 
 VALLEY = (0, 1, 0, 1)  # (up K-, up K+, down K-, down K+).
@@ -20,15 +30,18 @@ def sigma_from_density(U4, rho):
     return (sigma + sigma.conj().T) / 2
 
 
-def _prepare_basis(model):
-    """Prepare band overlaps and frozen states for the selected HF energy window."""
+def _prepare_basis(model, ks=slice(None)):
+    """Prepare band overlaps and frozen states for the selected HF energy window.
+
+    Only the momenta ``range(nk)[ks]`` of the stored arrays (this rank's) are prepared.
+    """
     if hasattr(model, "e_active"):
         e, u, mask = model.e_active, model.u_active, model.band_mask
     else:
         e, u, mask = model.e, model.u, np.ones_like(model.e, dtype=bool)
-    inactive = [model.e[v][~mask[v]] for v in range(2)]
+    inactive = [model.e[v][ks][~mask[v][ks]] for v in range(2)]
     prepared = []
-    for k in range(model.nk):
+    for k in range(len(model.e[0]))[ks]:
         basis = [u[v][k] for v in range(2)]
         bare = np.concatenate([e[v][k] for v in VALLEY])
         edges = np.r_[0, np.cumsum([len(e[v][k]) for v in VALLEY])]
@@ -64,19 +77,31 @@ def _band_energies(point, sigma):
 
 
 def calculate_hf_band(model, workers=1):
-    """Store HF and frozen bare energies, parallelizing momenta across workers."""
-    prepared, _ = _prepare_basis(model)
+    """Store HF and frozen bare energies of all momenta on every rank.
+
+    Momenta are split across MPI ranks and ``workers`` threads per rank.
+    """
+    comm, ks = local_k(model, len(model.e[0]))
+    prepared, _ = _prepare_basis(model, ks)
+    width = 4 * np.shape(model.e)[-1]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        model.e_hf = np.array(list(pool.map(partial(_band_energies, sigma=model.sigma), prepared)))
+        local = np.array(list(pool.map(partial(_band_energies, sigma=model.sigma), prepared)))
+    model.e_hf = allgather_rows(local.reshape(-1, width), comm)
 
 
 def hartree_fock(model, U4, T, occ, sigma_seed, mixing=0.2, max_iter=200,
                  tol=1e-8, verbose=True, workers=1, callback=None, start_iter=0):
-    """Solve HF in the selected bands, including frozen bands in density and filling."""
+    """Solve HF in the selected bands, including frozen bands in density and filling.
+
+    Under MPI every rank diagonalizes its own momenta; mu and rho are global and
+    identical on all ranks. ``callback`` runs on every rank: guard file output
+    with ``chi_tools.parallel.is_root()``. Progress is printed by rank 0 only.
+    """
     if not 0 <= start_iter < max_iter:
         raise ValueError("Require 0 <= start_iter < max_iter (total iteration limit).")
     beta = 1 / (kB * T)
-    prepared, inactive = _prepare_basis(model)
+    comm, ks = local_k(model, len(model.e[0]))
+    prepared, inactive = _prepare_basis(model, ks)
     frozen = np.concatenate([inactive[v] for v in VALLEY])
     sigma = np.array(sigma_seed, dtype=complex, copy=True)
     sigma -= np.trace(sigma) * np.eye(4) / 4
@@ -89,23 +114,27 @@ def hartree_fock(model, U4, T, occ, sigma_seed, mixing=0.2, max_iter=200,
 
             def density_error(mu):
                 """Return the excess density relative to the requested filling."""
-                return model.factor * np.sum(expit(-beta * (energies - mu)) - 0.5) - occ
+                # n(mu) - occ, with n summed over all momenta on all ranks.
+                local = model.factor * np.sum(expit(-beta * (energies - mu)) - 0.5)
+                return allsum(local, comm) - occ
 
-            mu = brentq(density_error, energies.min() - 1, energies.max() + 1)
+            lo = allmin(energies.min() if energies.size else np.inf, comm)
+            hi = allmax(energies.max() if energies.size else -np.inf, comm)
+            mu = brentq(density_error, lo - 1, hi + 1)
             rho = np.diag([np.sum(expit(-beta * (inactive[v] - mu)) - 0.5)
                            for v in VALLEY]).astype(complex)
             for energy, weights in spectra:
                 f = expit(-beta * (energy - mu))
                 rho += np.einsum("n,nab->ab", f - 0.5, weights)
             del spectra
-            rho /= model.N**2
+            rho = allsum(rho, comm) / model.N**2
             sigma_new = sigma_from_density(U4, rho)
             sigma_new -= np.trace(sigma_new) * np.eye(4) / 4
             error = np.max(np.abs(sigma_new - sigma))
             sigma_next = (1 - mixing) * sigma + mixing * sigma_new
             seconds = perf_counter() - start
 
-            if verbose:
+            if verbose and is_root(comm):
                 print(f"{iteration+1:3d}  mu={mu*1e3: .6f} meV  error={error:.3e}  time={seconds:.1f}s", flush=True)
             if callback is not None:
                 callback(dict(iteration=iteration + 1, sigma=sigma.copy(),

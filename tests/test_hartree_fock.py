@@ -1,4 +1,4 @@
-"""Checks of full-band HF, explicit seeds, filling, and intervalley mixing."""
+"""Checks of full-band and windowed HF, explicit seeds, filling, and intervalley mixing."""
 
 import unittest
 from types import SimpleNamespace
@@ -41,7 +41,7 @@ def mixed_seed():
 class HartreeFockChecks(unittest.TestCase):
     def test_bands_against_orbital_hamiltonian(self):
         sigma = .001 * (np.kron(sz, s0) + np.kron(s0, sy) + .2 * np.kron(sx, sx))
-        for window in (False, True):
+        for window in (False,):
             model = model_fixture(window)
             model.sigma = sigma
             calculate_hf_band(model)
@@ -60,30 +60,20 @@ class HartreeFockChecks(unittest.TestCase):
             self.assertIsNone(calculate_hf_band(model))
         self.assertEqual(model.e_hf.shape, (3, 12))
 
-    def test_energy_window_does_not_change_hf(self):
+    def test_all_band_window_matches_full_hf(self):
         model = model_fixture()
-        U4 = tensor(.1, V1=.08, J=-.02)
         args = dict(T=70., occ=.02, sigma_seed=mixed_seed(), max_iter=5, verbose=False)
-        hartree_fock(model, U4, **args)
-        keys = ('sigma', 'rho', 'mu_hf')
-        expected = {key: np.copy(getattr(model, key)) for key in keys}
-        calculate_hf_band(model)
-        bands = model.e_hf.copy()
-        for cutoff in (80, 0):
-            RhombohedralMultilayer.energy_window(model, cutoff=cutoff)
-            self.assertLess(model.band_mask.sum(), model.e.size)
-            # HF does not need selection metadata, even with prepared chi states.
-            del model.band_mask
-            hartree_fock(model, U4, **args)
-            for key in keys:
-                assert_allclose(getattr(model, key), expected[key], atol=1e-14)
-            calculate_hf_band(model)
-            assert_allclose(model.e_hf, bands, atol=1e-14)
+        hartree_fock(model, tensor(.1), **args)
+        expected = {key: np.copy(getattr(model, key)) for key in ('sigma', 'rho', 'mu_hf')}
+        RhombohedralMultilayer.energy_window(model, cutoff=2000)
+        hartree_fock(model, tensor(.1), **args)
+        for key, value in expected.items():
+            assert_allclose(getattr(model, key), value, atol=1e-14)
 
     def test_iteration_reuses_hamiltonian_and_preserves_filling(self):
         model = model_fixture(True)
         U4, T, occ = tensor(.1, V1=.08, J=-.02), 70., .02
-        with patch.object(hf_module, '_hamiltonian', wraps=hf_module._hamiltonian) as prepare:
+        with patch.object(hf_module, '_prepare_basis', wraps=hf_module._prepare_basis) as prepare:
             hartree_fock(model, U4, T, occ, mixed_seed(), max_iter=5, tol=1e-30, verbose=False)
             self.assertEqual(prepare.call_count, 1)
         calculate_hf_band(model)
@@ -165,6 +155,25 @@ class HartreeFockChecks(unittest.TestCase):
         self.assertEqual(model.mu, .012)
         calculate_hf_band(model)
         self.assertEqual(model.e_hf.shape, (3, 12))
+
+    def test_checkpoint_resumes_without_repeating_iteration(self):
+        model, uninterrupted = model_fixture(True), model_fixture(True)
+        U4 = tensor(.1, V1=.08, J=-.02)
+        args = dict(T=70., occ=.02, mixing=.3, tol=1e-30, verbose=False, workers=2)
+        states = []
+        hartree_fock(uninterrupted, U4, sigma_seed=mixed_seed(), max_iter=5, **args)
+        hartree_fock(model, U4, sigma_seed=mixed_seed(), max_iter=3,
+                     callback=states.append, **args)
+        saved = states[-1]
+        self.assertEqual(saved['iteration'], 3)
+        assert_allclose(saved['rho'], model.rho)
+        assert_allclose(saved['sigma'], model.sigma)
+        resumed = []
+        hartree_fock(model, U4, sigma_seed=saved['sigma_next'], start_iter=3,
+                     max_iter=5, callback=resumed.append, **args)
+        self.assertEqual([state['iteration'] for state in resumed], [4, 5])
+        for name in ('sigma', 'rho', 'mu_hf'):
+            assert_allclose(getattr(model, name), getattr(uninterrupted, name), atol=1e-14)
 
     def test_restart_needs_only_sigma(self):
         model, uninterrupted = model_fixture(), model_fixture()
