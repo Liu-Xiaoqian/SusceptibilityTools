@@ -1,7 +1,12 @@
+# Python caches and compiled files
 __pycache__/
 *.py[cod]
+
+# Build and packaging output (pip install -e ., python -m build)
 *.egg-info/
 build/
 dist/
+
+# Tools and environments
 .pytest_cache/
 .venv/
