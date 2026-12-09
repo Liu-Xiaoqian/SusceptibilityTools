@@ -1,6 +1,7 @@
 """Leading-instability classification for two-valley, spin-degenerate bubbles."""
 
 import numpy as np
+from .parallel import SERIAL, allgather_rows, split_range
 from .vertex import ph4_t2m, pp4_t2m
 
 
@@ -21,8 +22,13 @@ def kernel(self, vertices, channels="bare"):
     return {'Kd': Kd, 'Km': Km, 'Ks': Ks, 'Kt': Kt}
 
 
-def classify_instability(kernels, channels="bare", tol=1e-12):
-    """Return the phase codes from explicit density, magnetic, and pairing kernels."""
+def classify_instability(kernels, channels="bare", tol=1e-12, comm=None):
+    """Return the phase codes from explicit density, magnetic, and pairing kernels.
+
+    With an MPI ``comm`` (called on all its ranks with the same kernels) the grid
+    points are split across ranks and the codes gathered on every rank. The
+    default ``comm=None`` is serial, so it is safe inside rank-0-only code.
+    """
     # Bare: 0 = FL, 1 = Stoner, 2 = IVC.
     # Dressed: 0 = FL, 1 = d-Stoner, 2 = d-IVC, 3 = m-Stoner,
     # 4 = m-IVC, 5 = s-PDW, 6 = s-Cooper, 7 = t-PDW, 8 = t-Cooper.
@@ -34,6 +40,9 @@ def classify_instability(kernels, channels="bare", tol=1e-12):
         Kd, Km, Ks, Kt = np.broadcast_arrays(
             kernels['Kd'], kernels['Km'], kernels['Ks'], kernels['Kt'])
     phase = np.zeros(Kd.shape[:-2], dtype=int)
+    comm = SERIAL if comm is None else comm
+    points = list(np.ndindex(phase.shape))
+    mine = split_range(len(points), comm.size, comm.rank)
 
     def eigmax(K):
         """Return the largest real eigenvalue and its right eigenvector."""
@@ -46,7 +55,7 @@ def classify_instability(kernels, channels="bare", tol=1e-12):
         # Valley basis: (00), (01), (10), (11).
         return abs(v[1])**2 + abs(v[2])**2 > abs(v[0])**2 + abs(v[3])**2
 
-    for ind in np.ndindex(phase.shape):
+    for ind in points[mine]:
         ld, vd = eigmax(Kd[ind])
         lm, vm = eigmax(Km[ind])
         if channels == "bare":
@@ -74,4 +83,8 @@ def classify_instability(kernels, channels="bare", tol=1e-12):
         elif channel == 3:  # Triplet: PDW or Cooper.
             phase[ind] = 8 if intervalley(vt) else 7
 
+    if comm.size > 1:
+        # Each rank filled its own contiguous block of the flattened grid.
+        flat = phase.reshape(-1)
+        phase = allgather_rows(flat[mine], comm).reshape(phase.shape)
     return phase
